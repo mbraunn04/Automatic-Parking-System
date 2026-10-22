@@ -5,73 +5,84 @@
 #include <Servo.h>
 #include <Arduino.h>
 
-Servo cancela; // Cria um objeto do tipo Servo para controlar um servo motor
+Servo cancela;
 
-// Definindo os pinos dos sensores e do servo motor
+enum EstadoCancela {
+  CANCELA_FECHADA,
+  CANCELA_ABRINDO,
+  CANCELA_ABERTA,
+  CANCELA_FECHANDO
+};
+
 #define pin_sensor1_cancela A0
 #define pin_sensor2_cancela A1
 #define pin_cancela 13
-#define TOTAL_SENSORES 5
-const int pins_sensores_vagas[TOTAL_SENSORES] = {2, 3, 4, 5, 6}; // Pinos dos 5 sensores de obstáculo das vagas
-const int pins_LEDs[TOTAL_SENSORES] = {7, 8, 9, 10, 11}; // Pinos dos 5 sensores de LEDs das vagas
+#define TOTAL_SENSORES 3
 
-// Declaração de variáveis globais
+const int pins_sensores_vagas[TOTAL_SENSORES] = {2, 3, 4};
+const int pins_LEDs[TOTAL_SENSORES] = {7, 8, 9};
+
 int vagasLivres = 0;
-bool cancelaAberta = false;
+EstadoCancela estadoCancela = CANCELA_FECHADA;
+int posicaoCancela = 0;
 int sts_cancela_ent = 0, sts_cancela_saida = 0;
 int sts_vagas[TOTAL_SENSORES];
 
-unsigned long tempoAnterior = 0; // Controle de Tempo com millis()
-const unsigned long INTERVALO_LEITURA = 500; // Atualiza a cada 500ms (0,5s)
+unsigned long tempoAnterior = 0;
+const unsigned long INTERVALO_LEITURA = 500;
 
-int vagasAnterior = -1; // Armazena o estado anterior para só avisar quando o número de vagas MUDAR
+unsigned long inicioSensoresLivres = 0;
+bool aguardandoFechamento = false;
+const unsigned long TEMPO_SEGURO_FECHAMENTO = 1500; // Ajustado para 1.5s (mais prático)
 
-// Protótipos de funções
-void abrirCancela();
-void fecharCancela();
+unsigned long ultimoPassoServo = 0;
+const unsigned long INTERVALO_PASSO_SERVO = 15;
+const int POSICAO_ABERTA = 90;
+int ultimaPosicaoRelatada = -1;
+int ultimoSensorEntrada = HIGH;
+int ultimoSensorSaida = HIGH;
+
+int vagasAnterior = -1;
+
+void atualizarServo();
+void definirEstadoCancela(EstadoCancela novoEstado, const char* motivo);
+void registrarAlteracaoSensores();
+const char* nomeEstadoCancela(EstadoCancela estado);
+int posicaoAlvo(EstadoCancela estado);
 int controleVagas();
 
-// --------------------------------------------------------------------- //
-// SETUP                                                                 //
-// --------------------------------------------------------------------- //
-
 void setup() {
-
   Serial.begin(9600);
   
-  // Definindo os pinos dos sensores de obstáculo como ENTRADAS
   for (int i = 0; i < TOTAL_SENSORES; i++) {
     pinMode(pins_sensores_vagas[i], INPUT);
+    pinMode(pins_LEDs[i], OUTPUT);
   }
   pinMode(pin_sensor1_cancela, INPUT);
   pinMode(pin_sensor2_cancela, INPUT);
 
-  // Definindo os pinos dos LEDs como SAÍDAS
-  for (int i = 0; i < TOTAL_SENSORES; i++) {
-    pinMode(pins_LEDs[i], OUTPUT);
-  }
+  ultimoSensorEntrada = digitalRead(pin_sensor1_cancela);
+  ultimoSensorSaida = digitalRead(pin_sensor2_cancela);
 
-  // Associando o pino do servo ao objeto do servo
   cancela.attach(pin_cancela);
+  cancela.write(posicaoCancela);
 
+  Serial.println("Sistema iniciado. Cancela fechada; servo na posicao 0 graus.");
+  Serial.print("Sensores iniciais - entrada: ");
+  Serial.print(ultimoSensorEntrada == LOW ? "DETECTADO" : "LIVRE");
+  Serial.print(" | saida: ");
+  Serial.println(ultimoSensorSaida == LOW ? "DETECTADO" : "LIVRE");
 }
 
-// --------------------------------------------------------------------- //
-// LOOP                                                                  //
-// --------------------------------------------------------------------- //
-
 void loop() {
-
   unsigned long tempoAtual = millis();
 
   // LEITURA PERIÓDICA DAS VAGAS (A cada 500ms)
   if (tempoAtual - tempoAnterior >= INTERVALO_LEITURA) {
     tempoAnterior = tempoAtual;
 
-    // Executa a varredura chamando a função
     vagasLivres = controleVagas();
 
-    // Só imprime/envia se houver mudança nas vagas
     if (vagasLivres != vagasAnterior) {
       Serial.println("====================================");
       Serial.print("TOTAL DE VAGAS LIVRES: ");
@@ -80,74 +91,162 @@ void loop() {
       Serial.println(TOTAL_SENSORES);
       Serial.println("------------------------------------");
 
-      // Imprime o status individual de cada vaga
       for (int i = 0; i < TOTAL_SENSORES; i++) {
         Serial.print("Vaga ");
         Serial.print(i + 1);
         Serial.print(": ");
-
-        if (sts_vagas[i] == 1) {
-          Serial.println("[ LIVRE ]");
-        } else {
-          Serial.println("[ OCUPADA ]");
-        }
+        Serial.println(sts_vagas[i] == 1 ? "[ LIVRE ]" : "[ OCUPADA ]");
       }
       Serial.println("====================================\n");
 
-      vagasAnterior = vagasLivres; // Atualiza a referência
+      vagasAnterior = vagasLivres; // Atualização movida para dentro do bloco
     }
   }
   
   // LÓGICA DE CONTROLE DA CANCELA
-  // Leitura dos sensores da cancela
   sts_cancela_ent = digitalRead(pin_sensor1_cancela);
   sts_cancela_saida = digitalRead(pin_sensor2_cancela);
 
-  // ABRIR CANCELA
-  if (cancelaAberta == false) {
-    // Caso A: Carro entrando (precisa ter vaga livre)
-    if (digitalRead(pin_sensor1_cancela) == 0 && vagasLivres > 0) {
-      abrirCancela();
-      cancelaAberta = true;
+  registrarAlteracaoSensores();
+
+  bool sensoresLivres = (sts_cancela_ent == HIGH && sts_cancela_saida == HIGH);
+
+  // MÁQUINA DE ESTADOS DA CANCELA
+  if (estadoCancela == CANCELA_FECHADA) {
+    if ((sts_cancela_ent == LOW && vagasLivres > 0) || sts_cancela_saida == LOW) {
+      const char* motivo = sts_cancela_saida == LOW
+          ? "veiculo detectado na saida"
+          : "veiculo detectado na entrada e ha vaga";
+      definirEstadoCancela(CANCELA_ABRINDO, motivo);
+      aguardandoFechamento = false;
     }
-    // Caso B: Carro saindo do estacionamento
-    else if (digitalRead(pin_sensor2_cancela) == 0) {
-      abrirCancela();
-      cancelaAberta = true;
+  }
+  else if (estadoCancela == CANCELA_ABERTA) {
+    if (!sensoresLivres) {
+      aguardandoFechamento = false; // Tem veículo sobre um dos sensores
+    } else if (!aguardandoFechamento) {
+      inicioSensoresLivres = millis();
+      aguardandoFechamento = true;
+    } else if (millis() - inicioSensoresLivres >= TEMPO_SEGURO_FECHAMENTO) {
+      definirEstadoCancela(CANCELA_FECHANDO, "sensores livres pelo tempo de seguranca");
+      aguardandoFechamento = false;
+    }
+  }
+  else if (estadoCancela == CANCELA_FECHANDO) {
+    if (!sensoresLivres) {
+      definirEstadoCancela(CANCELA_ABRINDO, "sensor detectou veiculo durante fechamento");
+      aguardandoFechamento = false;
     }
   }
 
-  // FECHAR CANCELA
-  if (cancelaAberta == true) {
-
-    if (digitalRead(pin_sensor1_cancela) == 1 && digitalRead(pin_sensor2_cancela) == 1) { // Só fecha a cancela depois que o carro passar pelos dois sensores
-      delay(1000); // Aguarda o carro terminar de passar totalmente
-
-      if (digitalRead(pin_sensor1_cancela) == 1 && digitalRead(pin_sensor2_cancela) == 1) { // verificação de segurança - evitar fechar a cancela no carro da traseira
-        fecharCancela();
-        cancelaAberta = false;
-      } 
-    }
-  }
+  atualizarServo();
 }
 
-// --------------------------------------------------------------------- //
-// IMPLEMENTAÇÃO COMPLETA DAS FUNÇÕES                                    //
-// --------------------------------------------------------------------- //
-
-// Função para controlar o servo e abrir a cancela
-void abrirCancela() {
-  for (int pos = 0; pos <= 90; pos += 1) { // move a cancela de 0 graus para 90 graus
-    cancela.write(pos);              
-    delay(15);                       
+void definirEstadoCancela(EstadoCancela novoEstado, const char* motivo) {
+  if (novoEstado == estadoCancela) {
+    return;
   }
+
+  Serial.print("[");
+  Serial.print(millis());
+  Serial.print(" ms] Cancela: ");
+  Serial.print(nomeEstadoCancela(estadoCancela));
+  Serial.print(" -> ");
+  Serial.print(nomeEstadoCancela(novoEstado));
+  Serial.print(" | motivo: ");
+  Serial.print(motivo);
+  Serial.print(" | servo: ");
+  Serial.print(posicaoCancela);
+  Serial.print(" graus, destino: ");
+  Serial.print(posicaoAlvo(novoEstado));
+  Serial.println(" graus");
+
+  estadoCancela = novoEstado;
 }
 
-// Função para controlar o servo e fechar a cancela
-void fecharCancela() {
-  for (int pos = 90; pos >= 0; pos -= 1) { // move a cancela de 90 graus para 0 graus
-    cancela.write(pos);              
-    delay(15);                       
+const char* nomeEstadoCancela(EstadoCancela estado) {
+  switch (estado) {
+    case CANCELA_FECHADA: return "FECHADA";
+    case CANCELA_ABRINDO: return "ABRINDO";
+    case CANCELA_ABERTA: return "ABERTA";
+    case CANCELA_FECHANDO: return "FECHANDO";
+  }
+  return "DESCONHECIDO";
+}
+
+int posicaoAlvo(EstadoCancela estado) {
+  return (estado == CANCELA_ABRINDO || estado == CANCELA_ABERTA)
+      ? POSICAO_ABERTA
+      : 0;
+}
+
+void registrarAlteracaoSensores() {
+  if (sts_cancela_ent == ultimoSensorEntrada &&
+      sts_cancela_saida == ultimoSensorSaida) {
+    return;
+  }
+
+  Serial.print("[");
+  Serial.print(millis());
+  Serial.print(" ms] Sensores alterados - entrada: ");
+  Serial.print(sts_cancela_ent == LOW ? "DETECTADO" : "LIVRE");
+  Serial.print(" | saida: ");
+  Serial.print(sts_cancela_saida == LOW ? "DETECTADO" : "LIVRE");
+  Serial.print(" | vagas livres: ");
+  Serial.println(vagasLivres);
+
+  if (estadoCancela == CANCELA_FECHADA &&
+      sts_cancela_ent == LOW &&
+      sts_cancela_saida == HIGH &&
+      vagasLivres == 0) {
+    Serial.println("Decisao: entrada aguardando; nao ha vagas livres.");
+  }
+
+  ultimoSensorEntrada = sts_cancela_ent;
+  ultimoSensorSaida = sts_cancela_saida;
+}
+
+void atualizarServo() {
+  unsigned long tempoAtual = millis();
+
+  if (tempoAtual - ultimoPassoServo < INTERVALO_PASSO_SERVO) {
+    return;
+  }
+  ultimoPassoServo = tempoAtual;
+
+  if (estadoCancela == CANCELA_ABRINDO) {
+    if (posicaoCancela < POSICAO_ABERTA) {
+      posicaoCancela++;
+      cancela.write(posicaoCancela);
+    }
+    if (posicaoCancela >= POSICAO_ABERTA) {
+      definirEstadoCancela(CANCELA_ABERTA, "servo chegou a posicao aberta");
+    }
+  }
+  else if (estadoCancela == CANCELA_FECHANDO) {
+    if (posicaoCancela > 0) {
+      posicaoCancela--;
+      cancela.write(posicaoCancela);
+    }
+    if (posicaoCancela <= 0) {
+      definirEstadoCancela(CANCELA_FECHADA, "servo chegou a posicao fechada");
+      aguardandoFechamento = false;
+    }
+  }
+
+  if (posicaoCancela != ultimaPosicaoRelatada &&
+      (posicaoCancela % 15 == 0 ||
+       posicaoCancela == 0 ||
+       posicaoCancela == POSICAO_ABERTA)) {
+    Serial.print("[");
+    Serial.print(millis());
+    Serial.print(" ms] Movimento do servo: ");
+    Serial.print(posicaoCancela);
+    Serial.print("/");
+    Serial.print(POSICAO_ABERTA);
+    Serial.print(" graus | estado: ");
+    Serial.println(nomeEstadoCancela(estadoCancela));
+    ultimaPosicaoRelatada = posicaoCancela;
   }
 }
 
@@ -157,17 +256,15 @@ int controleVagas() {
   for (int i = 0; i < TOTAL_SENSORES; i++) {
     int estadoSensor = digitalRead(pins_sensores_vagas[i]);
 
-    if (estadoSensor == HIGH) { // Sensor em HIGH = VAGA LIVRE
+    if (estadoSensor == HIGH) { // Sensor HIGH = LIVRE
       contadorVagas++;
-      sts_vagas[i] = 1; // 1 representa LIVRE
-      digitalWrite(pins_LEDs[i], LOW); // Apaga LED indicativo
-    } else { // Sensor em LOW = VAGA OCUPADA
-      sts_vagas[i] = 0; // 0 representa OCUPADA
-      digitalWrite(pins_LEDs[i], HIGH); // Acende LED indicativo
+      sts_vagas[i] = 1;
+      digitalWrite(pins_LEDs[i], LOW);
+    } else { // Sensor LOW = OCUPADA
+      sts_vagas[i] = 0;
+      digitalWrite(pins_LEDs[i], HIGH);
     }
   }
 
   return contadorVagas;
 }
-
-
