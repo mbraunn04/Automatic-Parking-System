@@ -1,0 +1,1 @@
+Projeto apresentado no evento Próximo Passo, promovido pela Pró-Reitoria de Extensão da Uergs, voltado à divulgação dos cursos da universidade para estudantes do Ensino Médio. Fui responsável por apresentar o curso de Engenharia de Controle e Automação, graduação que curso atualmente.
